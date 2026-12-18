@@ -10,6 +10,8 @@ import {
   normalizeUpstreamError,
   rewriteSseLine,
   createSseLineRewriter,
+  normalizeFabrixBasePath,
+  withBearer,
 } from './fabrix';
 import type { FabrixConfig } from './fabrix';
 
@@ -61,7 +63,45 @@ describe('buildFabrixUrl', () => {
   });
 });
 
+describe('normalizeFabrixBasePath', () => {
+  it('발급 Endpoint 만 넣어도 /openapi/llm 을 붙이고, API 경로까지 붙여 넣으면 잘라낸다', () => {
+    const cases = [
+      '/sds/trial/api-llm',
+      '/sds/trial/api-llm/',
+      '/sds/trial/api-llm/openapi/llm',
+      '/sds/trial/api-llm/openapi/llm/',
+      '/sds/trial/api-llm/openapi/llm/v1',
+      '/sds/trial/api-llm/openapi/llm/v1/models',
+      '/sds/trial/api-llm/openapi/llm/chat/completions',
+      '/sds/trial/api-llm/OpenAPI/LLM/v1/chat/completions',
+    ];
+    for (const c of cases) {
+      expect(normalizeFabrixBasePath(c).toLowerCase(), c).toBe('/sds/trial/api-llm/openapi/llm');
+    }
+    expect(normalizeFabrixBasePath('/')).toBe('/openapi/llm');
+  });
+
+  it('buildFabrixUrl 도 정규화된 경로를 사용한다', () => {
+    const ep = new URL('https://h/sds/trial/api-llm');
+    expect(buildFabrixUrl(ep, 'chat').toString()).toBe('https://h/sds/trial/api-llm/openapi/llm/chat/completions');
+  });
+});
+
+describe('withBearer', () => {
+  it('Bearer 접두사가 없으면 붙이고, 있으면 유지한다', () => {
+    expect(withBearer('eyJ4')).toBe('Bearer eyJ4');
+    expect(withBearer('  Bearer eyJ4 ')).toBe('Bearer eyJ4');
+    expect(withBearer('bearer eyJ4')).toBe('bearer eyJ4');
+  });
+});
+
 describe('buildFabrixHeaders', () => {
+  it('토큰에 Bearer 접두사가 없으면 붙인다', () => {
+    const cfg = { ...baseConfig(), openapiToken: 'eyJraw' };
+    expect(buildFabrixHeaders({}, cfg)['x-openapi-token']).toBe('Bearer eyJraw');
+    expect(buildFabrixHeaders({ 'x-openapi-token': 'eyJclient' }, cfg)['x-openapi-token']).toBe('Bearer eyJclient');
+  });
+
   it('환경변수 인증값과 모델 id 헤더를 넣고 클라이언트 Authorization/host 는 전달하지 않는다', () => {
     const h = buildFabrixHeaders(
       { authorization: 'Bearer EMPTY', host: 'proxy', accept: 'text/event-stream' },
@@ -245,6 +285,43 @@ describe('fabrixErrorToOpenAI / normalizeUpstreamError', () => {
   it('R20000 과 코드 없는 응답은 에러가 아니다', () => {
     expect(fabrixErrorToOpenAI({ responseCode: 'R20000' })).toBeNull();
     expect(fabrixErrorToOpenAI({ foo: 1 })).toBeNull();
+  });
+
+  it('WSO2 에러는 code/description 을 보존하고 토큰 안내를 붙인다', () => {
+    const e = normalizeUpstreamError(
+      401,
+      JSON.stringify({ code: '900901', message: 'Invalid Credentials', description: 'Access failure for API: /sds/trial/api-llm/v1' })
+    );
+    expect(e.error.code).toBe('900901');
+    expect(e.error.type).toBe('authentication_error');
+    expect(e.error.message).toContain('Invalid Credentials - Access failure for API');
+    expect(e.error.message).toContain('FABRIX_OPENAPI_TOKEN');
+  });
+
+  it('OIDC 에러는 client 키 안내를 붙인다', () => {
+    const e = normalizeUpstreamError(
+      401,
+      JSON.stringify({ statusCode: 401, code: 'OIDC-TOKEN-17', error: 'Unauthorized', message: 'Unauthorized' })
+    );
+    expect(e.error.code).toBe('OIDC-TOKEN-17');
+    expect(e.error.message).toContain('FABRIX_CLIENT_KEY');
+  });
+
+  it('litellm 에러는 OpenAI 형식을 유지하고 모델 헤더 안내를 붙인다', () => {
+    const e = normalizeUpstreamError(
+      404,
+      JSON.stringify({
+        error: { message: 'FabriX model could not be resolved from the provided model headers.', type: 'auth_error', param: 'None', code: '404' },
+      })
+    );
+    expect(e.error).toMatchObject({ type: 'auth_error', param: null, code: '404' });
+    expect(e.error.message).toContain('x-llm-model-id');
+  });
+
+  it('WSO2 호출 한도 초과는 rate_limit_error', () => {
+    const e = normalizeUpstreamError(429, JSON.stringify({ code: '900804', message: 'Message throttled out', description: 'You have exceeded your quota' }));
+    expect(e.error.type).toBe('rate_limit_error');
+    expect(e.error.code).toBe('900804');
   });
 
   it('이미 OpenAI 에러 형식이면 그대로 둔다', () => {

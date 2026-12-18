@@ -71,17 +71,54 @@ export function loadFabrixConfig(env: NodeJS.ProcessEnv = process.env): FabrixCo
   };
 }
 
+// FabriX OpenAPI 접두 경로 (발급 Endpoint 뒤에 붙음)
+export const FABRIX_PREFIX_PATH = '/openapi/llm';
+
+/**
+ * 발급 Endpoint 경로를 `.../openapi/llm` 기준 경로로 정규화합니다.
+ * 발급받은 URL만 넣거나, /openapi/llm·/v1·/v1/models·/chat/completions 까지 붙여 넣어도 동작하게 합니다.
+ *
+ * 예: "/sds/trial/api-llm"                    → "/sds/trial/api-llm/openapi/llm"
+ *     "/sds/trial/api-llm/openapi/llm/v1/models" → "/sds/trial/api-llm/openapi/llm"
+ */
+export function normalizeFabrixBasePath(pathname: string): string {
+  const suffixes = ['/chat/completions', '/models', '/v1', '/'];
+  let path = pathname;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const s of suffixes) {
+      if (path.toLowerCase().endsWith(s)) {
+        path = path.slice(0, -s.length);
+        changed = true;
+      }
+    }
+  }
+  if (!path.toLowerCase().endsWith(FABRIX_PREFIX_PATH)) {
+    path += FABRIX_PREFIX_PATH;
+  }
+  return path;
+}
+
 /**
  * Endpoint URL 기준 대상 URL을 만듭니다.
- * - models: {ENDPOINT}/v1/models
- * - chat:   {ENDPOINT}/chat/completions
+ * - models: {ENDPOINT}/openapi/llm/v1/models
+ * - chat:   {ENDPOINT}/openapi/llm/chat/completions
  */
 export function buildFabrixUrl(endpoint: URL, kind: 'models' | 'chat'): URL {
-  const base = endpoint.pathname.replace(/\/+$/, '');
+  const base = normalizeFabrixBasePath(endpoint.pathname);
   const suffix = kind === 'models' ? '/v1/models' : '/chat/completions';
   const url = new URL(endpoint.toString());
   url.pathname = base + suffix;
   return url;
+}
+
+/**
+ * x-openapi-token 값에 `Bearer ` 접두사가 없으면 붙입니다.
+ */
+export function withBearer(token: string): string {
+  const t = token.trim();
+  return /^Bearer\s+/i.test(t) ? t : `Bearer ${t}`;
 }
 
 // ─────────────────────────────────────────────
@@ -121,7 +158,7 @@ export function buildFabrixHeaders(
       token = auth;
     }
   }
-  if (token) headers['x-openapi-token'] = token;
+  if (token) headers['x-openapi-token'] = withBearer(token);
 
   const email = headerValue(clientHeaders, 'x-generative-ai-user-email') || config.userEmail;
   if (email) headers['x-generative-ai-user-email'] = email;
@@ -418,26 +455,96 @@ export function fabrixErrorToOpenAI(json: unknown): { status: number; body: Open
 }
 
 /**
+ * HTTP 상태 코드에 맞는 OpenAI 에러 타입
+ */
+export function errorTypeForStatus(status: number): string {
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 404) return 'not_found_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status >= 500) return 'server_error';
+  return 'invalid_request_error';
+}
+
+/**
+ * FabriX 게이트웨이 계층별 에러에 대한 설정 안내 문구.
+ * (WSO2 게이트웨이 → OIDC → litellm 프록시 → vLLM 구조에서 관측된 에러 기준)
+ */
+export function fabrixErrorHint(status: number, code: string | null, message: string): string | undefined {
+  const m = message.toLowerCase();
+  if (code === '900901' || m.includes('invalid credentials')) {
+    return 'x-openapi-token(FABRIX_OPENAPI_TOKEN) 값과 만료 여부를 확인하세요';
+  }
+  if (code?.startsWith('OIDC')) {
+    return 'x-fabrix-client(FABRIX_CLIENT_KEY) 값이 잘못되었거나 만료되었습니다';
+  }
+  if (m.includes('invalid proxy server token') || m.includes('could not be resolved from the provided model headers')) {
+    return 'x-llm-model-id 가 없거나 잘못되었습니다. model 값을 /v1/models 의 id(modelId)로 지정하세요';
+  }
+  if (code === '900804' || status === 429) {
+    return 'FabriX 호출 한도를 초과했습니다';
+  }
+  if (status === 405 || m.includes('method not allowed')) {
+    return 'API 경로 오류입니다. FABRIX_ENDPOINT_URL 에는 발급받은 Endpoint URL 을 넣으세요';
+  }
+  return undefined;
+}
+
+function withHint(status: number, code: string | null, message: string): string {
+  const hint = fabrixErrorHint(status, code, message);
+  return hint ? `${message} (${hint})` : message;
+}
+
+/**
  * 업스트림 오류 응답(비 2xx)을 OpenAI 에러 형식으로 정규화합니다.
- * 이미 OpenAI 형식({error:{message}})이면 그대로 둡니다.
+ * 지원 형식:
+ * - litellm/OpenAI: {"error":{"message",...}}             → 형식 유지, 안내 문구만 보강
+ * - FabriX 응답 코드: {"responseCode":"R40001",...}       → R코드 매핑
+ * - WSO2:  {"code":"900901","message","description"}      → code/description 보존
+ * - OIDC:  {"statusCode":401,"code":"OIDC-TOKEN-17","message"}
+ * - 비JSON 텍스트
  */
 export function normalizeUpstreamError(status: number, rawBody: string): OpenAIError {
+  const type = errorTypeForStatus(status);
+  let json: any;
   try {
-    const json = JSON.parse(rawBody);
-    if (json?.error && typeof json.error === 'object' && 'message' in json.error) {
-      return json as OpenAIError;
-    }
-    const converted = fabrixErrorToOpenAI(json);
-    if (converted) return converted.body;
-    const msgKey = MESSAGE_KEYS.find((k) => typeof json?.[k] === 'string' && json[k]);
-    if (msgKey) return openAIError(json[msgKey], status >= 500 ? 'server_error' : 'invalid_request_error');
+    json = JSON.parse(rawBody);
   } catch {
-    // 비JSON 응답
+    const text = rawBody.trim() || `Upstream returned HTTP ${status}`;
+    return openAIError(withHint(status, null, text), type);
   }
-  return openAIError(
-    rawBody.trim() || `Upstream returned HTTP ${status}`,
-    status >= 500 ? 'server_error' : 'invalid_request_error'
-  );
+
+  // OpenAI 형식 (litellm)
+  if (json?.error && typeof json.error === 'object' && 'message' in json.error) {
+    const e = json.error;
+    const code = e.code === undefined || e.code === null ? null : String(e.code);
+    return {
+      error: {
+        message: withHint(status, code, String(e.message)),
+        type: typeof e.type === 'string' && e.type !== 'None' ? e.type : type,
+        param: typeof e.param === 'string' && e.param !== 'None' ? e.param : null,
+        code,
+      },
+    };
+  }
+
+  // FabriX R코드
+  const converted = fabrixErrorToOpenAI(json);
+  if (converted) return converted.body;
+
+  // WSO2 / OIDC / 기타 {code, message, description}
+  if (json && typeof json === 'object') {
+    const code = json.code === undefined || json.code === null ? null : String(json.code);
+    const msgKey = MESSAGE_KEYS.find((k) => typeof json[k] === 'string' && json[k]);
+    let message: string =
+      (msgKey ? json[msgKey] : undefined) ?? (typeof json.error === 'string' ? json.error : `Upstream returned HTTP ${status}`);
+    if (typeof json.description === 'string' && json.description && json.description !== message) {
+      message += ` - ${json.description}`;
+    }
+    return openAIError(withHint(status, code, message), type, code);
+  }
+
+  return openAIError(withHint(status, null, rawBody.trim() || `Upstream returned HTTP ${status}`), type);
 }
 
 // ─────────────────────────────────────────────
