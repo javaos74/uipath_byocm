@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { buildTargetPath, transformBody, proxyRequest } from './proxy';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { buildTargetPath, transformBody, proxyRequest, createModelsResponseLogger } from './proxy';
 import https from 'https';
 import { EventEmitter } from 'stream';
 import type { ProxyConfig } from '../types';
@@ -237,5 +237,77 @@ describe('proxyRequest', () => {
     // writeHead가 호출되지 않아야 함 (headersSent가 true이므로)
     expect(res.writeHead).not.toHaveBeenCalled();
     expect(res.end).toHaveBeenCalledWith('Bad Gateway');
+  });
+});
+
+describe('createModelsResponseLogger', () => {
+  let infoSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    // 상세 로깅 활성화 (기본은 비활성)
+    process.env.LOG_MODELS_RESPONSE = 'true';
+    // logger.info는 내부적으로 console.info를 사용 (기본 LOG_LEVEL=info)
+    infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    delete process.env.LOG_MODELS_RESPONSE;
+  });
+
+  it('LOG_MODELS_RESPONSE 가 꺼져 있으면 상태만 info 로 출력하고 body 는 출력하지 않는다', () => {
+    delete process.env.LOG_MODELS_RESPONSE;
+    const body = JSON.stringify({ object: 'list', data: [{ id: 'HCX-005' }] });
+
+    createModelsResponseLogger('ClovaX')(200, body);
+
+    const logged = output();
+    expect(logged).toContain('[ClovaX] /v1/models response status: 200');
+    expect(logged).not.toContain('ids');
+    expect(logged).not.toContain('HCX-005');
+  });
+
+  // spy에 기록된 모든 출력을 하나의 문자열로 합친다
+  const output = () => infoSpy.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n');
+
+  it('상태 코드를 info 레벨로 출력한다', () => {
+    createModelsResponseLogger('ClovaX')(200, '{}');
+    expect(output()).toContain('[ClovaX] /v1/models response status: 200');
+  });
+
+  it('data 배열의 모델 id 목록과 개수를 출력한다', () => {
+    const body = JSON.stringify({
+      object: 'list',
+      data: [{ id: 'HCX-005' }, { id: 'HCX-DASH-002' }],
+    });
+
+    createModelsResponseLogger('ClovaX')(200, body);
+
+    expect(output()).toContain('[ClovaX] /v1/models ids (2): HCX-005, HCX-DASH-002');
+  });
+
+  it('응답 body 전체를 들여쓴 JSON으로 출력한다', () => {
+    const body = JSON.stringify({ object: 'list', data: [{ id: 'solar-pro3' }] });
+
+    createModelsResponseLogger('Upstage')(200, body);
+
+    const logged = output();
+    expect(logged).toContain('[Upstage] /v1/models body:');
+    // JSON.stringify(json, null, 2) 형태로 들여쓰기 적용 확인
+    expect(logged).toContain('"object": "list"');
+    expect(logged).toContain('"id": "solar-pro3"');
+  });
+
+  it('data 배열이 없으면 id 목록은 출력하지 않는다', () => {
+    createModelsResponseLogger('ClovaX')(200, JSON.stringify({ object: 'list' }));
+    expect(output()).not.toContain('ids');
+  });
+
+  it('비JSON 응답은 원본 문자열을 그대로 출력한다', () => {
+    createModelsResponseLogger('ClovaX')(502, 'Bad Gateway');
+
+    const logged = output();
+    expect(logged).toContain('[ClovaX] /v1/models body (raw): Bad Gateway');
+    expect(logged).toContain('response status: 502');
   });
 });

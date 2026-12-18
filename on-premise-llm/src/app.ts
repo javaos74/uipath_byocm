@@ -7,6 +7,7 @@ import { logger } from './utils/logger';
 import { clovaxRouter } from './routes/clovax';
 import { upstageRouter } from './routes/upstage';
 import { exaoneRouter } from './routes/exaone';
+import { fabrixRouter } from './routes/fabrix';
 
 const app = express();
 const PORT = process.env.PORT || 8080;
@@ -18,6 +19,7 @@ app.use(express.raw({ type: '*/*', limit: '10mb' }));
 app.use('/clovax', clovaxRouter);
 app.use('/upstage', upstageRouter);
 app.use('/exaone', exaoneRouter);
+app.use('/fabrix', fabrixRouter);
 
 // TLS 환경변수 확인
 const tlsCert = process.env.TLS_CERT;

@@ -2,6 +2,7 @@
 
 import https from 'https';
 import type { Request, Response } from 'express';
+import { logger } from './logger';
 import { ProxyConfig, TransformOptions } from '../types';
 
 /**
@@ -50,6 +51,49 @@ export function transformBody(rawBody: Buffer, options: TransformOptions): Buffe
 
 // 프록시 응답 콜백 타입
 export type ProxyResponseCallback = (statusCode: number, responseBody: string) => void;
+
+/**
+ * /v1/models 응답 상세 로깅 활성화 여부 (LOG_MODELS_RESPONSE=true)
+ * 요청 시점에 읽으므로 재기동 없이 테스트에서도 바꿀 수 있습니다.
+ */
+export function isModelsResponseLoggingEnabled(): boolean {
+  return process.env.LOG_MODELS_RESPONSE?.toLowerCase() === 'true';
+}
+
+/**
+ * /v1/models 응답을 콘솔에 출력하는 콜백을 생성합니다.
+ * - LOG_MODELS_RESPONSE=true: info 레벨로 상태, 모델 id 목록, 들여쓴 전체 body 출력
+ *   (JSON 파싱 실패 시 원본 문자열 출력)
+ * - 그 외(기본): 다른 엔드포인트와 같이 상태는 info, body 는 debug 레벨로만 기록
+ */
+export function createModelsResponseLogger(vendor: string): ProxyResponseCallback {
+  return (statusCode, responseBody) => {
+    logger.info(`[${vendor}] /v1/models response status: ${statusCode}`);
+
+    if (!isModelsResponseLoggingEnabled()) {
+      logger.debug(`[${vendor}] /v1/models response body: ${responseBody}`);
+      return;
+    }
+
+    try {
+      const json = JSON.parse(responseBody);
+
+      // OpenAI 호환 응답은 data 배열에 모델 목록이 담겨 있음
+      const ids = Array.isArray(json?.data)
+        ? json.data.map((model: { id?: string }) => model?.id).filter(Boolean)
+        : [];
+
+      if (ids.length > 0) {
+        logger.info(`[${vendor}] /v1/models ids (${ids.length}): ${ids.join(', ')}`);
+      }
+
+      logger.info(`[${vendor}] /v1/models body:\n${JSON.stringify(json, null, 2)}`);
+    } catch {
+      // 비JSON 응답(에러 페이지 등)은 원본 그대로 출력
+      logger.info(`[${vendor}] /v1/models body (raw): ${responseBody}`);
+    }
+  };
+}
 
 /**
  * 대상 서버로 HTTPS 프록시 요청을 전송합니다.

@@ -1,7 +1,7 @@
 // Upstage 라우터 - Upstage API 프록시
 
 import { Router } from 'express';
-import { proxyRequest, transformBody } from '../utils/proxy';
+import { proxyRequest, transformBody, createModelsResponseLogger } from '../utils/proxy';
 import type { ProxyResponseCallback } from '../utils/proxy';
 import { logger } from '../utils/logger';
 import type { ProxyConfig, TransformOptions, BodyTransformer } from '../types';
@@ -43,9 +43,12 @@ const logResponse: ProxyResponseCallback = (statusCode, responseBody) => {
   logger.debug(`[Upstage] response body: ${responseBody}`);
 };
 
+// /v1/models 전용 응답 로깅 콜백 (모델 목록을 항상 콘솔에 출력)
+const logModelsResponse = createModelsResponseLogger('Upstage');
+
 // /upstage/v1/models - 모델 목록 조회 (body 변환 없이 그대로 프록시)
 router.all('/v1/models', (req, res) => {
-  proxyRequest(config, req, res, req.body, logResponse);
+  proxyRequest(config, req, res, req.body, logModelsResponse);
 });
 
 // /upstage/v1/embeddings - 임베딩 (body 변환 없이 그대로 프록시)
